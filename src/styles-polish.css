@@ -33,3 +33,4 @@ body{color:var(--ink);background:linear-gradient(145deg,#f6f8fb 0%,#f1f4f8 100%)
 .part-cell>span,.material-icon,.part-big-icon,.metric-icon{box-shadow:inset 0 0 0 1px #ffffff80}
 .search-box{background-image:linear-gradient(90deg,transparent 0 calc(100% - 80px),#eef2f9 calc(100% - 80px) calc(100% - 78px),transparent calc(100% - 78px))}
 @media(max-width:780px){.topbar:after,.metric:after,.metric:before,.table-panel:before,.lots-panel:before,.receive-form:before{display:none}.hero-strip:after{right:-80px;opacity:.28}}
+.inactive-row{background:#fafafa;color:#8b93a0}.inactive-row .user-cell strong,.inactive-row code{color:#8b93a0}.inactive-row .avatar{background:#f0f1f4;color:#8b93a0}.inactive-user{color:#8a7280}.inactive-user i{background:#b7bdc8}
