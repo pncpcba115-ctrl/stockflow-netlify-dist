@@ -124,13 +124,14 @@ function App() {
   if (loadError) return <WorkspaceError message={loadError} />
   if (!currentUser) return <LoginScreenPcb onLogin={() => setAuthReady(false)} />
 
-  const receiveMaterial = async (m: Material) => {
+  const receiveMaterial = async (incoming: Material[]) => {
+    let received = incoming
     if (supabase) {
-      const { data, error } = await supabase.from('materials').insert({ received_date: m.receivedDate, internal_part_number: m.internalPartNumber, manufacturing_part_number: m.manufacturingPartNumber, manufacturer: m.manufacturer, quantity: m.quantity, lot_code: m.lotCode, date_code: m.dateCode, expiry_date: m.expiryDate || null, storage_location: m.storageLocation, misc_info: m.miscInfo, receiver_name: m.receiver, created_by: currentUser.id }).select().single()
+      const { data, error } = await supabase.from('materials').insert(incoming.map(m => ({ received_date: m.receivedDate, internal_part_number: m.internalPartNumber, manufacturing_part_number: m.manufacturingPartNumber, manufacturer: m.manufacturer, quantity: m.quantity, lot_code: m.lotCode, date_code: m.dateCode, expiry_date: m.expiryDate || null, storage_location: m.storageLocation, misc_info: m.miscInfo, receiver_name: m.receiver, created_by: currentUser.id }))).select()
       if (error) { setToast(error.message); return }
-      m = fromMaterialRow(data)
+      received = (data || []).map(fromMaterialRow)
     }
-    setMaterials(v => [m, ...v]); setToast('Material received successfully'); navigate('search')
+    setMaterials(v => [...received, ...v]); setToast(`${received.length} lot${received.length === 1 ? '' : 's'} received successfully`); navigate('search')
   }
   const updateMaterials = async (next: Material[]) => {
     const changed = next.find(n => materials.some(m => m.id === n.id && (m.status !== n.status || m.expiryDate !== n.expiryDate)))
@@ -198,9 +199,9 @@ function App() {
       </header>
 
       <section className="content">
-        {page === 'dashboard' && <Dashboard materials={materials} navigate={navigate} selectPart={(p) => { setSelectedPart(p); setPage('search') }} />}
+        {page === 'dashboard' && <Dashboard materials={materials} currentUser={currentUser} navigate={navigate} selectPart={(p) => { setSelectedPart(p); setPage('search') }} />}
         {page === 'receive' && <ReceiveMaterial currentUser={currentUser} users={users} onSave={receiveMaterial} />}
-        {page === 'search' && !selectedPart && <MaterialSearch materials={materials} onSelect={setSelectedPart} />}
+        {page === 'search' && !selectedPart && <MaterialSearch materials={materials} currentUser={currentUser} onSelect={setSelectedPart} />}
         {page === 'search' && selectedPart && <LotDetails part={selectedPart} materials={materials} currentUser={currentUser} onBack={() => setSelectedPart(null)} onUpdate={updateMaterials} onSplitFinish={splitFinishedMaterial} onDelete={deleteMaterial} />}
         {page === 'users' && <UserManagementAdmin users={users} setUsers={setUsers} onToast={setToast} onCreate={createUser} onUpdateUser={updateUserAdmin} />}
       </section>
@@ -268,14 +269,15 @@ function LoginScreenPcb({ onLogin }: { onLogin: () => void }) {
   </div>
 }
 
-function Dashboard({ materials, navigate, selectPart }: { materials: Material[]; navigate: (p: Page) => void; selectPart: (p: string) => void }) {
+function Dashboard({ materials, currentUser, navigate, selectPart }: { materials: Material[]; currentUser: Profile; navigate: (p: Page) => void; selectPart: (p: string) => void }) {
   const active = materials.filter(m => m.status !== 'Finished')
   const finished = materials.filter(m => m.status === 'Finished').length
   const expiring = active.filter(m => new Date(m.expiryDate).getTime() - Date.now() < 1000 * 60 * 60 * 24 * 180).length
   const totalQty = active.reduce((s, m) => s + m.quantity, 0)
-  const recent = [...materials].sort((a, b) => b.receivedDate.localeCompare(a.receivedDate)).slice(0, 5)
+  const recent = [...materials].filter(m => m.status === 'New').sort((a, b) => b.receivedDate.localeCompare(a.receivedDate)).slice(0, 5)
+  const currentDate = new Intl.DateTimeFormat('en-US', { weekday: 'long', month: 'long', day: 'numeric' }).format(new Date())
   return <>
-    <div className="hero-strip"><div><span className="eyebrow">Wednesday, July 22</span><h2>Good morning, Alex.</h2><p>Here’s what’s happening in your materials room today.</p></div><button className="primary" onClick={() => navigate('receive')}><Plus size={18} /> Receive material</button></div>
+    <div className="hero-strip"><div><span className="eyebrow">{currentDate}</span><h2>Good morning, {currentUser.firstName}.</h2><p>Here’s what’s happening in your materials room today.</p></div><button className="primary" onClick={() => navigate('receive')}><Plus size={18} /> Receive material</button></div>
     <div className="metrics">
       <Metric icon={Boxes} label="Active lots" value={active.length} note={`${new Set(active.map(m => m.manufacturingPartNumber)).size} unique materials`} tone="blue" />
       <Metric icon={Warehouse} label="Available quantity" value={totalQty} note="Across all active lots" tone="violet" />
@@ -298,11 +300,28 @@ function Metric({ icon: Icon, label, value, note, tone }: { icon: typeof Boxes; 
   return <article className="metric"><span className={`metric-icon ${tone}`}><Icon size={21} /></span><div><span>{label}</span><strong>{value}</strong><small>{note}</small></div></article>
 }
 
-function ReceiveMaterial({ currentUser, users, onSave }: { currentUser: Profile; users: Profile[]; onSave: (m: Material) => void }) {
+type ReceiveLotForm = { id: string; quantity: string; lotCode: string; dateCode: string; expiryDate: string; storageLocation: string; miscInfo: string }
+const blankReceiveLot = (quantity = '1'): ReceiveLotForm => ({ id: crypto.randomUUID(), quantity, lotCode: '', dateCode: '', expiryDate: '', storageLocation: '', miscInfo: '' })
+
+function ReceiveMaterial({ currentUser, users, onSave }: { currentUser: Profile; users: Profile[]; onSave: (m: Material[]) => void }) {
   const [otherReceiver, setOtherReceiver] = useState(false)
-  const [form, setForm] = useState({ receivedDate: today(), internalPartNumber: '', manufacturingPartNumber: '', manufacturer: '', quantity: '1', lotCode: '', dateCode: '', expiryDate: '', storageLocation: '', miscInfo: '', receiver: `${currentUser.firstName} ${currentUser.lastName}` })
+  const [form, setForm] = useState({ receivedDate: today(), internalPartNumber: '', manufacturingPartNumber: '', manufacturer: '', quantity: '1', receiver: `${currentUser.firstName} ${currentUser.lastName}` })
+  const [lots, setLots] = useState<ReceiveLotForm[]>([blankReceiveLot()])
+  const [formError, setFormError] = useState('')
   const update = (name: string, value: string) => setForm(v => ({ ...v, [name]: value }))
-  const submit = (e: FormEvent) => { e.preventDefault(); onSave({ id: crypto.randomUUID(), ...form, quantity: Number(form.quantity), status: 'New', createdAt: new Date().toISOString() }) }
+  const updateLot = (id: string, name: keyof ReceiveLotForm, value: string) => setLots(v => v.map(l => l.id === id ? { ...l, [name]: value } : l))
+  const addLot = () => setLots(v => [...v, blankReceiveLot('')])
+  const removeLot = (id: string) => setLots(v => v.length === 1 ? v : v.filter(l => l.id !== id))
+  const clearForm = () => { setForm(v => ({ ...v, internalPartNumber: '', manufacturingPartNumber: '', manufacturer: '', quantity: '1' })); setLots([blankReceiveLot()]); setFormError('') }
+  const submit = (e: FormEvent) => {
+    e.preventDefault(); setFormError('')
+    const totalQty = Number(form.quantity)
+    const lotQty = lots.reduce((sum, lot) => sum + Number(lot.quantity || 0), 0)
+    if (!Number.isFinite(totalQty) || totalQty <= 0) { setFormError('Total quantity must be greater than 0.'); return }
+    if (lots.some(lot => !Number.isFinite(Number(lot.quantity)) || Number(lot.quantity) <= 0)) { setFormError('Each lot quantity must be greater than 0.'); return }
+    if (lotQty !== totalQty) { setFormError(`Lot quantities must equal the received quantity. Current lots total ${lotQty}, but received quantity is ${totalQty}.`); return }
+    onSave(lots.map(lot => ({ id: crypto.randomUUID(), receivedDate: form.receivedDate, internalPartNumber: form.internalPartNumber, manufacturingPartNumber: form.manufacturingPartNumber, manufacturer: form.manufacturer, quantity: Number(lot.quantity), lotCode: lot.lotCode, dateCode: lot.dateCode, expiryDate: lot.expiryDate, storageLocation: lot.storageLocation, miscInfo: lot.miscInfo, receiver: form.receiver, status: 'New', createdAt: new Date().toISOString() })))
+  }
   return <div className="form-layout">
     <form className="panel receive-form" onSubmit={submit}>
       <div className="form-section-title"><span>01</span><div><h3>Material identification</h3><p>Enter the manufacturer and part details.</p></div></div>
@@ -311,22 +330,27 @@ function ReceiveMaterial({ currentUser, users, onSave }: { currentUser: Profile;
         <Field label="Internal part number"><input placeholder="e.g. CHM-00142" value={form.internalPartNumber} onChange={e => update('internalPartNumber', e.target.value)} /></Field>
         <Field label="Manufacturing part number" required wide><input placeholder="e.g. SAC305-T3-500G" value={form.manufacturingPartNumber} onChange={e => update('manufacturingPartNumber', e.target.value)} required /></Field>
         <Field label="Manufacturer" required><input placeholder="e.g. Indium Corp." value={form.manufacturer} onChange={e => update('manufacturer', e.target.value)} required /></Field>
-        <Field label="Quantity" required><input min="1" type="number" value={form.quantity} onChange={e => update('quantity', e.target.value)} required /></Field>
+        <Field label="Total quantity received" required><input min="1" type="number" value={form.quantity} onChange={e => { update('quantity', e.target.value); if (lots.length === 1) updateLot(lots[0].id, 'quantity', e.target.value) }} required /></Field>
       </div>
       <div className="form-divider" />
-      <div className="form-section-title"><span>02</span><div><h3>Lot & storage details</h3><p>Add traceability, expiry, and location information.</p></div></div>
-      <div className="form-grid">
-        <Field label="Lot code"><input placeholder="Supplier lot code" value={form.lotCode} onChange={e => update('lotCode', e.target.value)} /></Field>
-        <Field label="Date code"><input placeholder="e.g. 2026-W28" value={form.dateCode} onChange={e => update('dateCode', e.target.value)} /></Field>
-        <Field label="Date of expiry"><input type="date" value={form.expiryDate} onChange={e => update('expiryDate', e.target.value)} /></Field>
-        <Field label="Storage location"><input placeholder="e.g. Cold Room · C-02" value={form.storageLocation} onChange={e => update('storageLocation', e.target.value)} /></Field>
-        <Field label="Misc. information" wide><textarea rows={3} placeholder="Handling notes, job reference, or other details" value={form.miscInfo} onChange={e => update('miscInfo', e.target.value)} /></Field>
-      </div>
+      <div className="form-section-title lot-section-head"><span>02</span><div><h3>Lot & storage details</h3><p>Add one line for each supplier lot and expiry date.</p></div><button type="button" className="secondary" onClick={addLot}><Plus size={17} /> Add lot</button></div>
+      <div className="receive-lots">{lots.map((lot, index) => <section className="receive-lot-card" key={lot.id}>
+        <div className="receive-lot-head"><div><span>LOT {String(index + 1).padStart(2, '0')}</span><strong>{lot.lotCode || 'New lot'}</strong></div>{lots.length > 1 && <button type="button" className="danger-icon" aria-label="Remove lot" onClick={() => removeLot(lot.id)}><Trash2 size={17} /></button>}</div>
+        <div className="form-grid">
+          <Field label="Lot quantity" required><input min="1" type="number" value={lot.quantity} onChange={e => updateLot(lot.id, 'quantity', e.target.value)} required /></Field>
+          <Field label="Lot code"><input placeholder="Supplier lot code" value={lot.lotCode} onChange={e => updateLot(lot.id, 'lotCode', e.target.value)} /></Field>
+          <Field label="Date code"><input placeholder="e.g. 2026-W28" value={lot.dateCode} onChange={e => updateLot(lot.id, 'dateCode', e.target.value)} /></Field>
+          <Field label="Date of expiry"><input type="date" value={lot.expiryDate} onChange={e => updateLot(lot.id, 'expiryDate', e.target.value)} /></Field>
+          <Field label="Storage location"><input placeholder="e.g. Cold Room - C-02" value={lot.storageLocation} onChange={e => updateLot(lot.id, 'storageLocation', e.target.value)} /></Field>
+          <Field label="Misc. information" wide><textarea rows={3} placeholder="Handling notes, job reference, or other details" value={lot.miscInfo} onChange={e => updateLot(lot.id, 'miscInfo', e.target.value)} /></Field>
+        </div>
+      </section>)}</div>
+      {formError && <div className="form-error"><AlertTriangle size={16} />{formError}</div>}
       <div className="form-divider" />
       <div className="form-section-title"><span>03</span><div><h3>Receiving information</h3><p>Confirm who physically received this material.</p></div></div>
       <div className="receiver-options"><label className={!otherReceiver ? 'selected' : ''}><input type="radio" checked={!otherReceiver} onChange={() => { setOtherReceiver(false); update('receiver', `${currentUser.firstName} ${currentUser.lastName}`) }} /><span className="avatar">AM</span><span><strong>{currentUser.firstName} {currentUser.lastName}</strong><small>Logged-in user</small></span><Check size={17} /></label><label className={otherReceiver ? 'selected' : ''}><input type="radio" checked={otherReceiver} onChange={() => { setOtherReceiver(true); update('receiver', '') }} /><span className="receiver-other"><UserPlus size={18} /></span><span><strong>Another person</strong><small>Select user or enter full name</small></span><Check size={17} /></label></div>
       {otherReceiver && <Field label="Receiver full name" required wide><input list="receivers" placeholder="Start typing a name…" value={form.receiver} onChange={e => update('receiver', e.target.value)} required /><datalist id="receivers">{users.map(u => <option key={u.id} value={`${u.firstName} ${u.lastName}`} />)}</datalist></Field>}
-      <div className="form-actions"><button type="button" className="secondary" onClick={() => setForm(v => ({ ...v, internalPartNumber: '', manufacturingPartNumber: '', manufacturer: '', lotCode: '', dateCode: '', expiryDate: '', storageLocation: '', miscInfo: '' }))}>Clear</button><button className="primary" type="submit"><PackageCheck size={18} /> Receive material</button></div>
+      <div className="form-actions"><button type="button" className="secondary" onClick={clearForm}>Clear</button><button className="primary" type="submit"><PackageCheck size={18} /> Receive material</button></div>
     </form>
     <aside className="form-tip"><div><ShieldCheck size={22} /></div><h3>Receiving checklist</h3><ul><li>Match the part number to the packing slip.</li><li>Confirm quantity and lot code.</li><li>Check the supplier expiry label.</li><li>Move temperature-sensitive stock promptly.</li></ul><p><LockKeyhole size={15} /> Finished records cannot be changed.</p></aside>
   </div>
@@ -341,26 +365,50 @@ const defaultColumns: SearchColumn[] = [
   { key: 'manufacturingPartNumber', label: 'Manufacturing part #', width: 210 },
   { key: 'internalPartNumber', label: 'Internal part #', width: 155 },
   { key: 'manufacturer', label: 'Manufacturer', width: 155 },
-  { key: 'quantity', label: 'Total qty', width: 100 },
+  { key: 'quantity', label: 'Qty', width: 100 },
   { key: 'lotCode', label: 'Lot code', width: 105 },
-  { key: 'expiryDate', label: 'Nearest expiry', width: 145 },
+  { key: 'expiryDate', label: 'Expiry date', width: 145 },
   { key: 'storageLocation', label: 'Storage location', width: 190 },
   { key: 'status', label: 'Status', width: 120 },
 ]
 
-function MaterialSearch({ materials, onSelect }: { materials: Material[]; onSelect: (part: string) => void }) {
+const defaultSearchStatuses: MaterialStatus[] = ['New', 'Open', 'Using']
+const searchStatusFilters: { label: string; value: MaterialStatus }[] = [{ label: 'New', value: 'New' }, { label: 'Open', value: 'Open' }, { label: 'Using', value: 'Using' }, { label: 'Close', value: 'Finished' }]
+
+function MaterialSearch({ materials, currentUser, onSelect }: { materials: Material[]; currentUser: Profile; onSelect: (part: string) => void }) {
   const [query, setQuery] = useState('')
   const [sort, setSort] = useState<{ key: keyof Material; asc: boolean }>({ key: 'manufacturingPartNumber', asc: true })
-  const [visible, setVisible] = useState<Set<keyof Material>>(new Set(defaultColumns.map(c => c.key)))
+  const columnStorageKey = `pnc-stockflow-columns-${currentUser.id}`
+  const [visible, setVisible] = useState<Set<keyof Material>>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(columnStorageKey) || '[]') as (keyof Material)[]
+      if (saved.length) return new Set(saved)
+    } catch {}
+    return new Set(defaultColumns.map(c => c.key))
+  })
+  const [statusFilter, setStatusFilter] = useState<Set<MaterialStatus>>(new Set(defaultSearchStatuses))
   const [columnsOpen, setColumnsOpen] = useState(false)
   const [widths, setWidths] = useState<Record<string, number>>(() => Object.fromEntries(defaultColumns.map(c => [c.key, c.width])))
 
+  useEffect(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(columnStorageKey) || '[]') as (keyof Material)[]
+      setVisible(saved.length ? new Set(saved) : new Set(defaultColumns.map(c => c.key)))
+    } catch {
+      setVisible(new Set(defaultColumns.map(c => c.key)))
+    }
+  }, [columnStorageKey])
+  useEffect(() => {
+    try { localStorage.setItem(columnStorageKey, JSON.stringify([...visible])) } catch {}
+  }, [columnStorageKey, visible])
+
   const materialRows = useMemo(() => {
     return [...materials]
+      .filter(m => statusFilter.has(m.status))
       .filter(m => `${m.internalPartNumber} ${m.manufacturingPartNumber} ${m.manufacturer}`.toLowerCase().includes(query.toLowerCase()))
       .sort((a, b) => String(a[sort.key]).localeCompare(String(b[sort.key]), undefined, { numeric: true }) * (sort.asc ? 1 : -1))
-  }, [materials, query, sort])
-  const uniquePartCount = new Set(materials.map(m => m.manufacturingPartNumber)).size
+  }, [materials, query, sort, statusFilter])
+  const uniquePartCount = new Set(materialRows.map(m => m.manufacturingPartNumber)).size
 
   const resize = (key: string, start: number, x: number) => {
     const move = (e: MouseEvent) => setWidths(v => ({ ...v, [key]: Math.max(80, start + e.clientX - x) }))
@@ -369,11 +417,13 @@ function MaterialSearch({ materials, onSelect }: { materials: Material[]; onSele
   }
   const toggleSort = (key: keyof Material) => setSort(v => ({ key, asc: v.key === key ? !v.asc : true }))
   const toggleColumn = (key: keyof Material) => setVisible(v => { const n = new Set(v); n.has(key) ? n.delete(key) : n.add(key); return n })
+  const toggleStatusFilter = (status: MaterialStatus) => setStatusFilter(v => { const n = new Set(v); n.has(status) ? n.delete(status) : n.add(status); return n })
 
   return <div className="search-page">
     <div className="search-controls"><div className="search-box"><Search size={19} /><input aria-label="Search materials" value={query} onChange={e => setQuery(e.target.value)} placeholder="Search internal or manufacturing part number…" />{query && <button onClick={() => setQuery('')}><X size={16} /></button>}<kbd>⌘ K</kbd></div><div className="column-menu-wrap"><button className="secondary" onClick={() => setColumnsOpen(v => !v)}><Settings2 size={17} /> Columns <ChevronDown size={15} /></button>{columnsOpen && <div className="column-menu"><strong>Show columns</strong>{defaultColumns.map(c => <label key={c.key}><input type="checkbox" checked={visible.has(c.key)} onChange={() => toggleColumn(c.key)} />{visible.has(c.key) ? <Eye size={16} /> : <EyeOff size={16} />}{c.label}</label>)}</div>}</div></div>
-    <div className="result-summary"><div><strong>{materialRows.length}</strong> shown lot records <span>·</span> {materials.length} total lot records <span>·</span> {uniquePartCount} unique materials</div><span>Click any row to view and edit its lots</span></div>
-    <section className="panel table-panel"><div className="table-scroll"><table><thead><tr>{defaultColumns.filter(c => visible.has(c.key)).map(c => <th key={c.key} style={{ width: widths[c.key], minWidth: widths[c.key] }} onClick={() => toggleSort(c.key)}><span>{c.label}<ArrowDownUp size={13} /></span><i className="resizer" onMouseDown={e => { e.stopPropagation(); resize(c.key, widths[c.key], e.clientX) }} /></th>)}<th className="action-th" /></tr></thead><tbody>{materialRows.map(m => <tr key={m.id} className={m.status === 'Finished' ? 'finished-row' : ''} onClick={() => onSelect(m.manufacturingPartNumber)}>{defaultColumns.filter(c => visible.has(c.key)).map(c => <td key={c.key}>{c.key === 'manufacturingPartNumber' ? <div className="part-cell"><span><Boxes size={18} /></span><div><strong>{m.manufacturingPartNumber}</strong><small>Updated {formatDate(m.receivedDate)}</small></div></div> : c.key === 'quantity' ? <strong>{m.quantity}</strong> : c.key === 'lotCode' ? <span>{m.lotCode || '—'}</span> : c.key === 'expiryDate' ? formatDate(m.expiryDate) : c.key === 'status' ? <StatusBadge status={m.status} /> : String(m[c.key] || '—')}</td>)}<td><button className="edit-btn" aria-label={`Edit ${m.manufacturingPartNumber}`}><Pencil size={16} /></button></td></tr>)}</tbody></table>{materialRows.length === 0 && <div className="empty"><Search size={28} /><h3>No materials found</h3><p>Try a different internal or manufacturing part number.</p></div>}</div><div className="table-foot"><span>Showing {materialRows.length} of {materials.length}</span><div><button disabled><ChevronLeft size={16} /></button><b>1</b><button disabled><ChevronRight size={16} /></button></div></div></section>
+    <div className="filter-tags">{searchStatusFilters.map(f => <button key={f.value} type="button" className={`filter-tag ${statusFilter.has(f.value) ? 'active' : ''}`} onClick={() => toggleStatusFilter(f.value)}><i className={`dot dot-${f.value.toLowerCase()}`} />{f.label}</button>)}</div>
+    <div className="result-summary"><div><strong>{materialRows.length}</strong> line items <span>·</span> {uniquePartCount} unique materials</div><span>Click any row to view and edit its lots</span></div>
+    <section className="panel table-panel"><div className="table-scroll"><table><thead><tr>{defaultColumns.filter(c => visible.has(c.key)).map(c => <th key={c.key} style={{ width: widths[c.key], minWidth: widths[c.key] }} onClick={() => toggleSort(c.key)}><span>{c.label}<ArrowDownUp size={13} /></span><i className="resizer" onMouseDown={e => { e.stopPropagation(); resize(c.key, widths[c.key], e.clientX) }} /></th>)}<th className="action-th" /></tr></thead><tbody>{materialRows.map(m => <tr key={m.id} className={m.status === 'Finished' ? 'finished-row' : ''} onClick={() => onSelect(m.manufacturingPartNumber)}>{defaultColumns.filter(c => visible.has(c.key)).map(c => <td key={c.key}>{c.key === 'manufacturingPartNumber' ? <div className="part-cell"><span><Boxes size={18} /></span><div><strong>{m.manufacturingPartNumber}</strong><small>Updated {formatDate(m.receivedDate)}</small></div></div> : c.key === 'quantity' ? <strong>{m.quantity}</strong> : c.key === 'lotCode' ? <span>{m.lotCode || '—'}</span> : c.key === 'expiryDate' ? formatDate(m.expiryDate) : c.key === 'status' ? <StatusBadge status={m.status} /> : String(m[c.key] || '—')}</td>)}<td><button className="edit-btn" aria-label={`Edit ${m.manufacturingPartNumber}`}><Pencil size={16} /></button></td></tr>)}</tbody></table>{materialRows.length === 0 && <div className="empty"><Search size={28} /><h3>No materials found</h3><p>Try a different status filter or part number.</p></div>}</div><div className="table-foot"><span>Showing {materialRows.length} line items</span><div><button disabled><ChevronLeft size={16} /></button><b>1</b><button disabled><ChevronRight size={16} /></button></div></div></section>
   </div>
 }
 
